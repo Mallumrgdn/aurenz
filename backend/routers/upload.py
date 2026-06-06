@@ -2,9 +2,9 @@ import os, uuid
 from fastapi import APIRouter, UploadFile, File, Form, Depends, HTTPException
 from typing import List
 from services.auth_service import usuario_atual
-from services.pdf_reader import extrair_texto_pdf
+from services.pdf_reader import extrair_transacoes_pdf
 from services.classificador import analisar_com_gemini
-from database import get_db
+from models.database import get_supabase as get_db
 import json
 
 router = APIRouter()
@@ -33,8 +33,10 @@ async def upload_extrato(
         except Exception as e:
             raise HTTPException(500, f"Erro ao salvar {file.filename}: {e}")
 
-        texto = extrair_texto_pdf(conteudo)
-        textos_completos.append(f"=== EXTRATO: {file.filename} ===\n{texto}")
+        banco, transacoes = extrair_transacoes_pdf(conteudo)
+        banco_det, trans = extrair_transacoes_pdf(conteudo)
+        texto_ext = "\n".join([f"{t["data"]} {t["descricao"]} {t["valor"]}" for t in trans])
+        textos_completos.append(f"=== EXTRATO: {file.filename} ===\n{texto_ext}")
 
     texto_unificado = "\n\n".join(textos_completos)
     resultado = analisar_com_gemini(texto_unificado, nome_cliente, cpf_cliente)

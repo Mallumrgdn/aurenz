@@ -3,7 +3,7 @@ from models.database import get_supabase
 from models.schemas import AnaliseRequest, AnaliseResultado
 from services.auth_service import usuario_atual
 from services.pdf_reader import extrair_transacoes_pdf
-from services.classificador import analisar
+from services.classificador import classificar_transacoes
 import json
 
 router = APIRouter(prefix="/analise", tags=["Análise"])
@@ -35,13 +35,13 @@ async def executar_analise(
     banco_detectado, transacoes_raw = extrair_transacoes_pdf(pdf_bytes)
 
     # Executar classificação
-    resultado: AnaliseResultado = analisar(
-        transacoes_raw=transacoes_raw,
+    resultado_dict = classificar_transacoes(
+        transacoes=transacoes_raw,
         nome_cliente=body.nome_cliente,
         cpf_cliente=body.cpf_cliente,
-        analise_id=analise_id,
-        banco_detectado=banco_detectado,
     )
+    resultado_dict["banco_detectado"] = banco_detectado
+    resultado: AnaliseResultado = AnaliseResultado(**resultado_dict)
 
     # Salvar resultado no banco
     db.table("analises").update({

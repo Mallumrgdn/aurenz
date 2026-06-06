@@ -1,153 +1,461 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { useRouter } from "next/navigation";
 import { login, register } from "@/lib/api";
 import { useAuth } from "@/lib/auth-context";
 
-export default function LoginPage() {
-  const router = useRouter();
-  const { setAuth } = useAuth();
-  const [mode, setMode] = useState<"login" | "register">("login");
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
-  const [showSenha, setShowSenha] = useState(false);
-  const [form, setForm] = useState({ nome: "", email: "", senha: "", confirmar: "", creci: "" });
+// ── Types ──────────────────────────────────────────────────────────────────────
+type Mode = "login" | "register";
 
-  function update(key: string, value: string) {
-    setForm((f) => ({ ...f, [key]: value }));
-    setError("");
+interface FormState {
+  nome: string;
+  email: string;
+  senha: string;
+  confirmar: string;
+  creci: string;
+}
+
+// ── Validation helpers (front-end only — server MUST re-validate) ──────────────
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function sanitize(value: string): string {
+  // Strip leading/trailing whitespace; remove control characters
+  return value.replace(/[\x00-\x1F\x7F]/g, "").trimStart();
+}
+
+function validateForm(mode: Mode, form: FormState): string | null {
+  if (mode === "register") {
+    const nome = form.nome.trim();
+    if (!nome || nome.length < 2)   return "Informe seu nome completo.";
+    if (nome.length > 100)          return "Nome muito longo.";
   }
+
+  if (!EMAIL_RE.test(form.email))   return "Informe um e-mail válido.";
+  if (form.email.length > 254)      return "E-mail muito longo.";
+
+  if (form.senha.length < 8)        return "Senha deve ter ao menos 8 caracteres.";
+  if (form.senha.length > 128)      return "Senha muito longa.";
+
+  // Basic complexity: at least one letter and one number
+  if (mode === "register") {
+    if (!/[a-zA-Z]/.test(form.senha)) return "Senha deve conter ao menos uma letra.";
+    if (!/[0-9]/.test(form.senha))    return "Senha deve conter ao menos um número.";
+    if (form.senha !== form.confirmar) return "As senhas não coincidem.";
+
+    if (form.creci.length > 20) return "CRECI inválido.";
+  }
+
+  return null;
+}
+
+// ── Field component ────────────────────────────────────────────────────────────
+interface FieldProps {
+  label: string;
+  type: string;
+  value: string;
+  onChange: (v: string) => void;
+  placeholder?: string;
+  required?: boolean;
+  maxLength?: number;
+  autoComplete?: string;
+}
+
+function Field({ label, type, value, onChange, placeholder, required, maxLength, autoComplete }: FieldProps) {
+  return (
+    <div>
+      <label style={{
+        display: "block", color: "rgba(196,153,42,0.65)", fontSize: 11,
+        fontWeight: 600, marginBottom: 7, letterSpacing: "0.1em", textTransform: "uppercase",
+      }}>
+        {label}
+      </label>
+      <input
+        type={type}
+        value={value}
+        onChange={(e) => onChange(sanitize(e.target.value))}
+        placeholder={placeholder}
+        required={required}
+        maxLength={maxLength}
+        autoComplete={autoComplete}
+        spellCheck={false}
+        style={{
+          width: "100%",
+          background: "rgba(255,255,255,0.05)",
+          border: "1px solid rgba(255,255,255,0.1)",
+          borderRadius: 10, padding: "12px 15px",
+          color: "#fff", fontSize: 14, outline: "none",
+          transition: "border-color 0.2s, box-shadow 0.2s",
+        }}
+        onFocus={(e) => {
+          e.target.style.borderColor = "rgba(196,153,42,0.6)";
+          e.target.style.boxShadow = "0 0 0 3px rgba(196,153,42,0.08)";
+        }}
+        onBlur={(e) => {
+          e.target.style.borderColor = "rgba(255,255,255,0.1)";
+          e.target.style.boxShadow = "none";
+        }}
+      />
+    </div>
+  );
+}
+
+// ── Main page ──────────────────────────────────────────────────────────────────
+export default function LoginPage() {
+  const router   = useRouter();
+  const { setAuth } = useAuth();
+
+  const [mode,      setMode]      = useState<Mode>("login");
+  const [loading,   setLoading]   = useState(false);
+  const [error,     setError]     = useState("");
+  const [showSenha, setShowSenha] = useState(false);
+  const [mounted,   setMounted]   = useState(false);
+  const [attempts,  setAttempts]  = useState(0); // simple client-side throttle
+  const [form, setForm] = useState<FormState>({
+    nome: "", email: "", senha: "", confirmar: "", creci: "",
+  });
+
+  useEffect(() => {
+    const id = setTimeout(() => setMounted(true), 80);
+    return () => clearTimeout(id);
+  }, []);
+
+  // Reset error + showSenha when switching modes
+  useEffect(() => {
+    setError("");
+    setShowSenha(false);
+    setForm({ nome: "", email: "", senha: "", confirmar: "", creci: "" });
+  }, [mode]);
+
+  const update = useCallback((key: keyof FormState, value: string) => {
+    setForm((f) => ({ ...f, [key]: sanitize(value) }));
+    setError("");
+  }, []);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+
+    // Simple client-side rate-limit feedback (real throttle lives on the server)
+    if (attempts >= 5) {
+      setError("Muitas tentativas. Aguarde um momento.");
+      return;
+    }
+
+    const validationError = validateForm(mode, form);
+    if (validationError) {
+      setError(validationError);
+      return;
+    }
+
     setLoading(true);
     setError("");
+
     try {
       if (mode === "login") {
-        const { token, user } = await login(form.email, form.senha);
-        if (token && user) { setAuth(token, user); router.replace("/dashboard"); }
+        const { token, user } = await login(form.email.trim().toLowerCase(), form.senha);
+        if (token && user) {
+          setAttempts(0);
+          setAuth(token, user);
+          router.replace("/dashboard");
+        } else {
+          setAttempts((a) => a + 1);
+          setError("Credenciais inválidas.");
+        }
       } else {
-        if (form.senha !== form.confirmar) { setError("As senhas não coincidem."); setLoading(false); return; }
-        if (form.senha.length < 8) { setError("Senha deve ter ao menos 8 caracteres."); setLoading(false); return; }
-        const { token, user } = await register(form.nome, form.email, form.senha, form.creci);
-        if (token && user) { setAuth(token, user); router.replace("/dashboard"); }
+        const { token, user } = await register(
+          form.nome.trim(),
+          form.email.trim().toLowerCase(),
+          form.senha,
+          form.creci.trim(),
+        );
+        if (token && user) {
+          setAuth(token, user);
+          router.replace("/dashboard");
+        } else {
+          setError("Não foi possível criar a conta. Tente novamente.");
+        }
       }
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "Erro ao conectar com o servidor.");
+      setAttempts((a) => a + 1);
+      // Never expose internal error details to the UI
+      const msg = err instanceof Error ? err.message : "";
+      const safe =
+        msg.includes("já cadastrado") || msg.includes("inválid") || msg.includes("não encontrado")
+          ? msg
+          : "Erro ao conectar com o servidor. Tente novamente.";
+      setError(safe);
     } finally {
       setLoading(false);
     }
   }
 
   return (
-    <div style={{ minHeight: "100vh", display: "flex", background: "#0B1220", fontFamily: "'Inter', -apple-system, sans-serif" }}>
-      <div style={{ flex: 1, display: "flex", flexDirection: "column", justifyContent: "space-between", padding: "48px 56px", background: "linear-gradient(160deg, #0d1b2e 0%, #0B1220 60%, #0a1628 100%)", borderRight: "1px solid rgba(255,255,255,0.06)", minWidth: 0 }} className="login-left-panel">
-        <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-          <div style={{ width: 36, height: 36, borderRadius: 8, background: "#C4992A", display: "flex", alignItems: "center", justifyContent: "center" }}>
-            <svg width="18" height="18" viewBox="0 0 18 18" fill="none"><path d="M9 2L15 6V12L9 16L3 12V6L9 2Z" fill="white" fillOpacity="0.9"/></svg>
-          </div>
-          <div>
-            <div style={{ color: "#fff", fontWeight: 600, fontSize: 14 }}>Império Consultoria</div>
-            <div style={{ color: "rgba(255,255,255,0.35)", fontSize: 11 }}>CRECI 9384 J</div>
-          </div>
-        </div>
-        <div>
-          <div style={{ display: "inline-flex", alignItems: "center", gap: 6, background: "rgba(196,153,42,0.12)", border: "1px solid rgba(196,153,42,0.25)", borderRadius: 20, padding: "4px 12px", marginBottom: 28 }}>
-            <div style={{ width: 6, height: 6, borderRadius: "50%", background: "#C4992A" }} />
-            <span style={{ color: "#C4992A", fontSize: 12, fontWeight: 500 }}>Sistema de Análise Bancária</span>
-          </div>
-          <h1 style={{ color: "#fff", fontSize: 36, fontWeight: 700, lineHeight: 1.15, letterSpacing: "-0.03em", margin: "0 0 16px" }}>
-            Análise de<br /><span style={{ color: "#C4992A" }}>Crédito</span> Inteligente
+    <>
+      <style>{`
+        *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+        body { background: #05080D; overflow-y: auto; }
+        button { cursor: pointer; }
+        input::placeholder { color: rgba(255,255,255,0.2) !important; }
+        input { caret-color: #C4992A; }
+        @keyframes fadeUp {
+          from { opacity: 0; transform: translateY(16px); }
+          to   { opacity: 1; transform: translateY(0); }
+        }
+        @keyframes spin { to { transform: rotate(360deg); } }
+        .tab-btn { transition: all 0.2s ease; }
+        .tab-btn:hover { filter: brightness(1.12); }
+        .submit-btn { transition: all 0.2s ease; }
+        .submit-btn:hover:not(:disabled) {
+          filter: brightness(1.1);
+          transform: translateY(-2px);
+          box-shadow: 0 10px 36px rgba(196,153,42,0.5) !important;
+        }
+        @media (max-width: 860px) {
+          .left-text  { display: none !important; }
+          .right-panel { width: 100% !important; }
+        }
+      `}</style>
+
+      <div style={{
+        minHeight: "100vh", width: "100vw",
+        display: "flex", position: "relative", overflow: "hidden",
+        fontFamily: "'Inter', -apple-system, sans-serif",
+      }}>
+
+        {/* ── Foto de fundo estática ── */}
+        <div aria-hidden="true" style={{
+          position: "fixed", inset: 0, zIndex: 0,
+          backgroundImage: "url('/logo Aurenz.png')",
+          backgroundSize: "cover",
+          backgroundPosition: "center center",
+          backgroundRepeat: "no-repeat",
+        }} />
+
+        {/* Véu escuro */}
+        <div aria-hidden="true" style={{
+          position: "fixed", inset: 0, zIndex: 1,
+          background: "rgba(4,6,11,0.52)",
+        }} />
+
+        {/* ── Esquerda: branding ── */}
+        <div
+          className="left-text"
+          style={{
+            flex: 1, minWidth: 0,
+            position: "relative", zIndex: 2,
+            display: "flex", flexDirection: "column",
+            justifyContent: "flex-end",
+            padding: "0 80px 64px 64px",
+            opacity: mounted ? 1 : 0,
+            animation: mounted ? "fadeUp 0.9s ease 0.1s forwards" : "none",
+          }}
+        >
+          <h1 style={{
+            fontSize: 64, fontWeight: 900,
+            letterSpacing: "-0.06em", lineHeight: 1,
+            margin: "0 0 10px",
+            color: "#D4A832",
+            textShadow: "0 2px 24px rgba(196,153,42,0.5)",
+          }}>
+            Auren&apos;z
           </h1>
-          <p style={{ color: "rgba(255,255,255,0.45)", fontSize: 14, lineHeight: 1.7, margin: 0, maxWidth: 320 }}>
-            Leitura automatizada de extratos bancários e geração de relatórios profissionais.
+
+          <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 14 }}>
+            <div aria-hidden="true" style={{ height: 1, width: 30, background: "linear-gradient(90deg, transparent, rgba(196,153,42,0.7))" }} />
+            <span style={{
+              color: "rgba(220,175,65,0.9)", fontSize: 11, fontWeight: 700,
+              letterSpacing: "0.24em", textTransform: "uppercase",
+              textShadow: "0 1px 8px rgba(0,0,0,0.9)",
+            }}>
+              Analytics Platform
+            </span>
+            <div aria-hidden="true" style={{ height: 1, width: 30, background: "linear-gradient(90deg, rgba(196,153,42,0.7), transparent)" }} />
+          </div>
+
+          <p style={{
+            color: "rgba(255,255,255,0.88)", fontSize: 14, lineHeight: 1.8,
+            maxWidth: 300, textShadow: "0 1px 12px rgba(0,0,0,0.95)",
+          }}>
+            Análise de crédito inteligente e relatórios bancários profissionais em segundos.
           </p>
-          <div style={{ marginTop: 36, display: "flex", flexDirection: "column", gap: 12 }}>
-            {[["Todos os bancos brasileiros","Bradesco, Itaú, CEF, BB, Nubank e mais"],["Classificação automática","Válido, Parcial ou Excluído por CPF/sobrenome"],["Relatório PDF profissional","Pronto para entregar ao banco"]].map(([t, d]) => (
-              <div key={t} style={{ display: "flex", gap: 12, alignItems: "flex-start" }}>
-                <div style={{ width: 20, height: 20, borderRadius: "50%", background: "rgba(196,153,42,0.15)", border: "1px solid rgba(196,153,42,0.3)", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0, marginTop: 1 }}>
-                  <svg width="10" height="8" viewBox="0 0 10 8" fill="none"><path d="M1 4L3.5 6.5L9 1" stroke="#C4992A" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/></svg>
-                </div>
-                <div>
-                  <div style={{ color: "rgba(255,255,255,0.8)", fontSize: 13, fontWeight: 500 }}>{t}</div>
-                  <div style={{ color: "rgba(255,255,255,0.35)", fontSize: 12, marginTop: 1 }}>{d}</div>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-        <div style={{ color: "rgba(255,255,255,0.2)", fontSize: 11 }}>© 2026 Império Consultoria Habitacional.</div>
-      </div>
 
-      <div style={{ width: 480, flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center", padding: "48px 40px", background: "#0f1825" }} className="login-right-panel">
-        <div style={{ width: "100%", maxWidth: 380 }}>
-          <div style={{ marginBottom: 32 }}>
-            <h2 style={{ color: "#fff", fontSize: 22, fontWeight: 700, letterSpacing: "-0.02em", margin: "0 0 6px" }}>
-              {mode === "login" ? "Acesse sua conta" : "Crie sua conta"}
-            </h2>
-            <p style={{ color: "rgba(255,255,255,0.4)", fontSize: 13, margin: 0 }}>
-              {mode === "login" ? "Entre com suas credenciais para continuar" : "Preencha os dados para se cadastrar"}
-            </p>
-          </div>
-          <div style={{ display: "flex", background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.07)", borderRadius: 10, padding: 4, marginBottom: 28 }}>
-            {(["login", "register"] as const).map((m) => (
-              <button key={m} type="button" onClick={() => { setMode(m); setError(""); }}
-                style={{ flex: 1, padding: "9px 0", border: "none", borderRadius: 7, cursor: "pointer", fontSize: 13, fontWeight: 500, background: mode === m ? "#C4992A" : "transparent", color: mode === m ? "#fff" : "rgba(255,255,255,0.4)" }}>
-                {m === "login" ? "Entrar" : "Cadastrar"}
-              </button>
-            ))}
-          </div>
-          <form onSubmit={handleSubmit} style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-            {mode === "register" && (
-              <>
-                <Field label="Nome completo" type="text" value={form.nome} onChange={(v) => update("nome", v)} placeholder="Seu nome completo" required />
-                <Field label="CRECI (opcional)" type="text" value={form.creci} onChange={(v) => update("creci", v)} placeholder="Ex: 9384 J" />
-              </>
-            )}
-            <Field label="E-mail" type="email" value={form.email} onChange={(v) => update("email", v)} placeholder="corretor@email.com" required />
-            <div style={{ position: "relative" }}>
-              <Field label="Senha" type={showSenha ? "text" : "password"} value={form.senha} onChange={(v) => update("senha", v)} placeholder={mode === "register" ? "Mínimo 8 caracteres" : "Sua senha"} required />
-              <button type="button" onClick={() => setShowSenha(!showSenha)} style={{ position: "absolute", right: 14, bottom: 11, background: "none", border: "none", cursor: "pointer", color: "rgba(255,255,255,0.3)", padding: 0 }}>
-                {showSenha
-                  ? <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M17.94 17.94A10.07 10.07 0 0112 20c-7 0-11-8-11-8a18.45 18.45 0 015.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0112 4c7 0 11 8 11 8a18.5 18.5 0 01-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
-                  : <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>}
-              </button>
+          <p style={{ marginTop: 40, color: "rgba(255,255,255,0.18)", fontSize: 11 }}>
+            © 2026 Auren&apos;z. Todos os direitos reservados.
+          </p>
+        </div>
+
+        {/* ── Direita: formulário ── */}
+        <div
+          className="right-panel"
+          style={{
+            width: 500, flexShrink: 0,
+            position: "relative", zIndex: 2,
+            display: "flex", alignItems: "center", justifyContent: "center",
+            padding: "48px 44px",
+            opacity: mounted ? 1 : 0,
+            animation: mounted ? "fadeUp 0.9s ease 0.2s forwards" : "none",
+          }}
+        >
+          <div style={{
+            width: "100%", maxWidth: 390,
+            background: "rgba(4,6,12,0.62)",
+            backdropFilter: "blur(32px) saturate(1.5)",
+            WebkitBackdropFilter: "blur(32px) saturate(1.5)",
+            borderRadius: 20,
+            border: "1px solid rgba(196,153,42,0.12)",
+            padding: "40px 36px",
+            boxShadow: "0 24px 80px rgba(0,0,0,0.5)",
+          }}>
+
+            <div style={{ marginBottom: 32 }}>
+              <h2 style={{
+                color: "#fff", fontSize: 26, fontWeight: 800,
+                letterSpacing: "-0.035em", margin: "0 0 8px",
+              }}>
+                {mode === "login" ? "Bem-vindo de volta" : "Criar nova conta"}
+              </h2>
+              <p style={{ color: "rgba(255,255,255,0.35)", fontSize: 13, lineHeight: 1.65 }}>
+                {mode === "login" ? "Acesse sua dashboard para continuar" : "Preencha os dados para começar"}
+              </p>
             </div>
-            {mode === "register" && (
-              <Field label="Confirmar senha" type="password" value={form.confirmar} onChange={(v) => update("confirmar", v)} placeholder="Repita a senha" required />
-            )}
-            {error && (
-              <div style={{ background: "rgba(220,38,38,0.08)", border: "1px solid rgba(220,38,38,0.25)", borderRadius: 8, padding: "10px 14px", color: "#fca5a5", fontSize: 13, display: "flex", gap: 8 }}>
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" style={{ flexShrink: 0, marginTop: 1 }}><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-                {error}
+
+            {/* Tabs */}
+            <div role="tablist" style={{
+              display: "flex",
+              background: "rgba(255,255,255,0.04)",
+              border: "1px solid rgba(255,255,255,0.08)",
+              borderRadius: 12, padding: 4, marginBottom: 28,
+            }}>
+              {(["login", "register"] as const).map((m) => (
+                <button
+                  key={m}
+                  role="tab"
+                  aria-selected={mode === m}
+                  className="tab-btn"
+                  type="button"
+                  onClick={() => setMode(m)}
+                  style={{
+                    flex: 1, padding: "10px 0", border: "none", borderRadius: 9,
+                    fontSize: 13, fontWeight: 600,
+                    background: mode === m ? "linear-gradient(135deg,#A87820,#D4A832)" : "transparent",
+                    color: mode === m ? "#fff" : "rgba(255,255,255,0.32)",
+                    boxShadow: mode === m ? "0 2px 16px rgba(196,153,42,0.38)" : "none",
+                  }}
+                >
+                  {m === "login" ? "Entrar" : "Cadastrar"}
+                </button>
+              ))}
+            </div>
+
+            {/* Formulário */}
+            <form onSubmit={handleSubmit} noValidate style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+              {mode === "register" && (
+                <>
+                  <Field
+                    label="Nome completo" type="text"
+                    value={form.nome} onChange={(v) => update("nome", v)}
+                    placeholder="Seu nome completo"
+                    required maxLength={100} autoComplete="name"
+                  />
+                  <Field
+                    label="CRECI (opcional)" type="text"
+                    value={form.creci} onChange={(v) => update("creci", v)}
+                    placeholder="Ex: 9384 J"
+                    maxLength={20} autoComplete="off"
+                  />
+                </>
+              )}
+
+              <Field
+                label="E-mail" type="email"
+                value={form.email} onChange={(v) => update("email", v)}
+                placeholder="voce@aurenz.com.br"
+                required maxLength={254}
+                autoComplete={mode === "login" ? "username" : "email"}
+              />
+
+              <div style={{ position: "relative" }}>
+                <Field
+                  label="Senha"
+                  type={showSenha ? "text" : "password"}
+                  value={form.senha} onChange={(v) => update("senha", v)}
+                  placeholder={mode === "register" ? "Mínimo 8 caracteres" : "Sua senha"}
+                  required maxLength={128}
+                  autoComplete={mode === "login" ? "current-password" : "new-password"}
+                />
+                <button
+                  type="button"
+                  aria-label={showSenha ? "Ocultar senha" : "Mostrar senha"}
+                  onClick={() => setShowSenha((s) => !s)}
+                  style={{
+                    position: "absolute", right: 14, bottom: 12,
+                    background: "none", border: "none",
+                    color: "rgba(255,255,255,0.28)", padding: 0,
+                  }}
+                >
+                  {showSenha
+                    ? <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0112 20c-7 0-11-8-11-8a18.45 18.45 0 015.06-5.94" /><path d="M9.9 4.24A9.12 9.12 0 0112 4c7 0 11 8 11 8a18.5 18.5 0 01-2.16 3.19" /><line x1="1" y1="1" x2="23" y2="23" /></svg>
+                    : <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" /><circle cx="12" cy="12" r="3" /></svg>}
+                </button>
               </div>
-            )}
-            <button type="submit" disabled={loading} style={{ marginTop: 4, background: loading ? "rgba(196,153,42,0.5)" : "#C4992A", border: "none", borderRadius: 10, padding: "13px 0", color: "#fff", fontSize: 14, fontWeight: 600, cursor: loading ? "not-allowed" : "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 8 }}>
-              {loading
-                ? <><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" style={{ animation: "spin 0.8s linear infinite" }}><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/></svg>Aguarde...</>
-                : mode === "login" ? "Entrar no sistema →" : "Criar conta →"}
-            </button>
-          </form>
-          <div style={{ marginTop: 28, paddingTop: 24, borderTop: "1px solid rgba(255,255,255,0.06)", display: "flex", alignItems: "center", gap: 8 }}>
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="rgba(255,255,255,0.2)" strokeWidth="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0110 0v4"/></svg>
-            <span style={{ color: "rgba(255,255,255,0.2)", fontSize: 11 }}>Acesso protegido por JWT • Dados criptografados</span>
+
+              {mode === "register" && (
+                <Field
+                  label="Confirmar senha" type="password"
+                  value={form.confirmar} onChange={(v) => update("confirmar", v)}
+                  placeholder="Repita a senha"
+                  required maxLength={128} autoComplete="new-password"
+                />
+              )}
+
+              {error && (
+                <div
+                  role="alert"
+                  aria-live="assertive"
+                  style={{
+                    background: "rgba(220,38,38,0.08)", border: "1px solid rgba(220,38,38,0.2)",
+                    borderRadius: 10, padding: "11px 14px", color: "#fca5a5", fontSize: 13,
+                    display: "flex", gap: 9, alignItems: "flex-start",
+                  }}
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true" style={{ flexShrink: 0, marginTop: 1 }}>
+                    <circle cx="12" cy="12" r="10" /><line x1="12" y1="8" x2="12" y2="12" /><line x1="12" y1="16" x2="12.01" y2="16" />
+                  </svg>
+                  {error}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={loading || attempts >= 5}
+                className="submit-btn"
+                style={{
+                  marginTop: 6,
+                  background: loading
+                    ? "rgba(196,153,42,0.3)"
+                    : "linear-gradient(135deg,#96700E 0%,#C4992A 40%,#E8C040 70%,#C4992A 100%)",
+                  border: "none", borderRadius: 12, padding: "14px 0",
+                  color: loading ? "rgba(255,255,255,0.4)" : "#1a1000",
+                  fontSize: 14, fontWeight: 800,
+                  display: "flex", alignItems: "center", justifyContent: "center", gap: 8,
+                  letterSpacing: "-0.01em",
+                  boxShadow: loading ? "none" : "0 4px 24px rgba(196,153,42,0.42)",
+                  cursor: loading || attempts >= 5 ? "not-allowed" : "pointer",
+                  opacity: attempts >= 5 ? 0.5 : 1,
+                }}
+              >
+                {loading
+                  ? <><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" aria-hidden="true" style={{ animation: "spin 0.8s linear infinite" }}><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83" /></svg>Aguarde...</>
+                  : mode === "login" ? "Entrar na dashboard →" : "Criar conta →"}
+              </button>
+            </form>
+
+            <div style={{ marginTop: 28, textAlign: "center", color: "rgba(255,255,255,0.12)", fontSize: 11 }}>
+              © 2026 Auren&apos;z. Todos os direitos reservados.
+            </div>
           </div>
         </div>
       </div>
-      <style>{`@keyframes spin{to{transform:rotate(360deg)}}@media(max-width:768px){.login-left-panel{display:none!important}.login-right-panel{width:100%!important}}`}</style>
-    </div>
-  );
-}
-
-function Field({ label, type, value, onChange, placeholder, required }: { label: string; type: string; value: string; onChange: (v: string) => void; placeholder?: string; required?: boolean }) {
-  return (
-    <div>
-      <label style={{ display: "block", color: "rgba(255,255,255,0.5)", fontSize: 12, fontWeight: 500, marginBottom: 6, letterSpacing: "0.02em" }}>{label.toUpperCase()}</label>
-      <input type={type} value={value} onChange={(e) => onChange(e.target.value)} placeholder={placeholder} required={required}
-        style={{ width: "100%", boxSizing: "border-box", background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.09)", borderRadius: 8, padding: "11px 14px", color: "#fff", fontSize: 14, outline: "none" }}
-        onFocus={(e) => e.target.style.borderColor = "rgba(196,153,42,0.6)"}
-        onBlur={(e) => e.target.style.borderColor = "rgba(255,255,255,0.09)"} />
-    </div>
+    </>
   );
 }
